@@ -52,8 +52,8 @@ type server struct {
 	extensions     []Extension
 	topologySet    bool
 
-	closed bool
-	closes []chan bool
+	stopping chan struct{}
+	closes   []chan bool
 }
 
 // Options represent all the options supported by the server.
@@ -71,9 +71,11 @@ func NewServer(b *Broker, serviceName string, options Options) (Server, error) {
 		methods:     make(map[string]MethodHandler),
 		specs:       make(map[string]Spec),
 		autoAck:     options.AutoAck,
+		stopping:    make(chan struct{}),
 	}
 
-	err := s.setupTopology()
+	conn, _ := b.currentConnection()
+	err := s.setupTopology(conn)
 
 	if err != nil {
 		return nil, err
@@ -82,12 +84,17 @@ func NewServer(b *Broker, serviceName string, options Options) (Server, error) {
 	return s, nil
 }
 
-func (s *server) setupTopology() error {
+func (s *server) setupTopology(conn brokerConnection) error {
 	s.m.Lock()
 	defer s.m.Unlock()
+	select {
+	case <-s.stopping:
+		return amqp.ErrClosed
+	default:
+	}
 
 	var err error
-	s.channel, err = s.broker.openChannel()
+	s.channel, err = conn.Channel()
 
 	if err != nil {
 		return err
@@ -128,23 +135,54 @@ func (s *server) setupTopology() error {
 	return nil
 }
 
-func (s *server) serve() {
+func (s *server) serve(failAfter time.Duration) {
 	notifyCh := s.broker.NotifyReestablish()
+	var backoff <-chan time.Time
+	var retry topologyRetry
+	failFast := func() {
+		select {
+		case <-s.stopping:
+		default:
+			log.Fatalf("[PORTHOS] Topology unavailable for %s; exiting", failAfter)
+		}
+	}
 
-	for !s.closed {
-		if !s.broker.IsConnected() {
-			<-notifyCh
-
+serving:
+	for {
+		select {
+		case <-s.stopping:
+			break serving
+		default:
+		}
+		conn, connected := s.broker.currentConnection()
+		if !connected || backoff != nil {
+			select {
+			case <-s.stopping:
+				break serving
+			case <-notifyCh:
+				// Consume the notification without shortening any outstanding backoff.
+			case <-backoff:
+				backoff = nil
+			}
 			continue
 		}
 
 		if !s.topologySet {
-			err := s.setupTopology()
-
-			if err != nil {
-				log.Printf("[PORTHOS] Error setting up topology after reconnection [%s]", err)
+			err := s.setupTopology(conn)
+			if err == nil {
+				retry.reset()
+				continue
+			}
+			select {
+			case <-s.stopping:
+				break serving
+			default:
 			}
 
+			delay := retry.nextDelay(failAfter, failFast)
+			s.broker.discardClosedConnection(conn, err)
+			log.Printf("[PORTHOS] Topology setup failed, retrying in %s: %v", delay, err)
+			backoff = time.After(delay)
 			continue
 		}
 
@@ -166,8 +204,38 @@ func (s *server) serve() {
 		s.topologySet = false
 	}
 
-	for _, c := range s.closes {
+	retry.reset()
+	s.m.Lock()
+	closes := s.closes
+	s.m.Unlock()
+	for _, c := range closes {
 		c <- true
+	}
+}
+
+type topologyRetry struct {
+	timer *time.Timer
+	delay time.Duration
+}
+
+func (r *topologyRetry) nextDelay(failAfter time.Duration, failFast func()) time.Duration {
+	if r.timer == nil {
+		// The deadline must also fire if AMQP blocks or never reports a reconnection.
+		r.timer = time.AfterFunc(failAfter, failFast)
+		r.delay = time.Second
+	} else {
+		r.delay *= 2
+		if r.delay > 30*time.Second {
+			r.delay = 30 * time.Second
+		}
+	}
+	return r.delay
+}
+
+func (r *topologyRetry) reset() {
+	if r.timer != nil {
+		r.timer.Stop()
+		*r = topologyRetry{}
 	}
 }
 
@@ -276,28 +344,33 @@ func (s *server) AddExtension(ext Extension) {
 }
 
 func (s *server) ListenAndServe() {
-	s.serve()
+	s.serve(5 * time.Minute)
 }
 
 func (s *server) Close() {
-	s.closed = true
-	s.channel.Close()
+	s.m.Lock()
+	defer s.m.Unlock()
+	select {
+	case <-s.stopping:
+	default:
+		close(s.stopping)
+	}
+	if s.channel != nil {
+		s.channel.Close()
+	}
 }
 
 func (s *server) Shutdown() {
-	ch := make(chan bool)
-
-	go func() {
-		ch <- <-s.NotifyClose()
-	}()
-
+	ch := s.NotifyClose()
 	s.Close()
 	<-ch
 }
 
 func (s *server) NotifyClose() <-chan bool {
 	receiver := make(chan bool)
+	s.m.Lock()
 	s.closes = append(s.closes, receiver)
+	s.m.Unlock()
 
 	return receiver
 }
